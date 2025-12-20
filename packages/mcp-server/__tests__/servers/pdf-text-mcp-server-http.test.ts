@@ -180,6 +180,7 @@ describe('PdfTextMcpServerHttp', () => {
           pageCount: 1,
           processingTime: 100,
           fileSize: 1024,
+          textDirection: 'ltr' as const,
         };
         const base64Content = Buffer.from('fake pdf content').toString('base64');
         mockExtractor.extractTextFromBuffer.mockResolvedValue(mockResult);

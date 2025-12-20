@@ -63,7 +63,7 @@ just demo
 Terminal 1 - Start the MCP server:
 ```bash
 cd packages/mcp-server
-just run  # Runs locally on port 3000
+TRANSPORT_MODE=http just run  # Runs locally on port 3000
 ```
 
 Terminal 2 - Run the agent:

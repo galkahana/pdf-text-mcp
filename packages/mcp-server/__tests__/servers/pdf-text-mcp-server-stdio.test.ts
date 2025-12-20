@@ -133,6 +133,7 @@ describe('PdfTextMcpServerStdio', () => {
           pageCount: 1,
           processingTime: 100,
           fileSize: 1024,
+          textDirection: 'ltr' as const,
         };
         mockExtractor.extractText.mockResolvedValue(mockResult);
 
