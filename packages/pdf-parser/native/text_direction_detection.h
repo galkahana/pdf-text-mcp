@@ -1,15 +1,8 @@
 /**
  * Text Direction Detection Module
  *
- * Automatic detection of text direction (LTR vs RTL) for PDF documents.
- * Uses multi-signal analysis combining:
- * 1. Alignment analysis (primary signal - 70% weight)
- * 2. Unicode script analysis (secondary signal - 30% weight)
- *
  * Public API: Only DetectTextDirection() is exposed.
  * All other functions and structures are internal implementation details.
- *
- * @see docs/phase-9-text-direction-detection.md for detailed algorithm description
  */
 
 #ifndef TEXT_DIRECTION_DETECTION_H
@@ -17,18 +10,37 @@
 
 #include "TextExtraction.h"
 
+// ============================================================================
+// DIRECTION RESULT CODES
+// ============================================================================
+
+#define DIRECTION_LTR 0
+#define DIRECTION_RTL 1
+
 namespace PdfParser {
 
 /**
- * Main text direction detection function
+ * Determines whether a PDF document is LTR or RTL by combining two signals:
  *
- * Analyzes document layout and content to determine RTL vs LTR direction.
- * Uses multi-signal approach:
- * - Alignment analysis: Examines variance of text edge positions
- * - Unicode script analysis: Counts RTL vs LTR characters
+ * 1. Alignment signal (70% weight):
+ *    Text placements are grouped into lines per page. For each page, the
+ *    variance of left-edge and right-edge positions is compared. A tighter
+ *    left margin (low left variance) votes LTR; a tighter right margin votes
+ *    RTL. Pages where both margins have similar variance abstain. The final
+ *    alignment confidence is the ratio of RTL votes to total votes.
+ *
+ * 2. Content signal (30% weight):
+ *    All text is scanned for Unicode script codepoints. Hebrew, Arabic,
+ *    Syriac, and Thaana count as RTL; Latin, Cyrillic, and Greek count as
+ *    LTR. Neutral characters (digits, punctuation) are ignored. The content
+ *    confidence is the proportion of RTL characters among all directional
+ *    characters.
+ *
+ * Both signals produce a 0.0–1.0 confidence toward RTL (0.5 = neutral).
+ * The weighted sum is compared against RTL_DECISION_THRESHOLD to decide.
  *
  * @param textsForPages Text placements for all pages from TextExtraction
- * @return 0 for LTR (Left-to-Right), 1 for RTL (Right-to-Left)
+ * @return DIRECTION_LTR (0) or DIRECTION_RTL (1)
  */
 int DetectTextDirection(const ParsedTextPlacementListList& textsForPages);
 

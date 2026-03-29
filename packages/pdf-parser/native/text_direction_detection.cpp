@@ -13,6 +13,46 @@
 namespace PdfParser {
 
 // ============================================================================
+// DETECTION THRESHOLDS (internal — see text_direction_detection.h for overview)
+//
+// LINE_HEIGHT_THRESHOLD (5.0 pt)
+//   Max vertical distance (PDF points) for two placements to be on the same
+//   line. Body text is typically 10-12pt, so 5pt absorbs baseline jitter
+//   without merging distinct lines.
+//
+// MIN_LINES_FOR_ANALYSIS (3)
+//   Pages with fewer lines are skipped. Variance is meaningless on 1-2 lines;
+//   3 is the minimum for a useful spread estimate.
+//
+// ALIGNMENT_VARIANCE_RATIO (0.7)
+//   A page votes LTR when leftVar < rightVar * 0.7 (left margin is ~30%
+//   tighter). Symmetric for RTL. Pages with similar variance abstain,
+//   reducing noise from centered or justified layouts.
+//
+// ALIGNMENT_WEIGHT / CONTENT_WEIGHT (0.7 / 0.3)
+//   Alignment (margin structure) is the stronger physical signal because
+//   PDFs lay out RTL text right-aligned. Content (character script ratio)
+//   is secondary since mixed-language docs are common. The 30% weight lets
+//   content tip the result only when alignment is genuinely ambiguous.
+//
+// CONFIDENCE_NEUTRAL (0.5)
+//   Returned when a signal has no data (no votes or no directional chars).
+//   Ensures the absent signal doesn't bias the combined score.
+//
+// RTL_DECISION_THRESHOLD (0.5)
+//   Combined score >= 0.5 yields RTL. Ties lean RTL because mis-detecting
+//   RTL as LTR (garbled reading order) is costlier than the reverse.
+// ============================================================================
+
+#define LINE_HEIGHT_THRESHOLD       5.0
+#define MIN_LINES_FOR_ANALYSIS      3
+#define ALIGNMENT_VARIANCE_RATIO    0.7
+#define ALIGNMENT_WEIGHT            0.7
+#define CONTENT_WEIGHT              0.3
+#define CONFIDENCE_NEUTRAL          0.5
+#define RTL_DECISION_THRESHOLD      0.5
+
+// ============================================================================
 // INTERNAL STRUCTURES (not exposed in public API)
 // ============================================================================
 
@@ -30,16 +70,13 @@ struct LineMetrics {
  * Aggregated direction analysis across all pages
  */
 struct DirectionAnalysis {
-    double leftEdgeVariance;
-    double rightEdgeVariance;
     int totalRtlChars;
     int totalLtrChars;
     int ltrVotes;
     int rtlVotes;
 
     DirectionAnalysis()
-        : leftEdgeVariance(0.0), rightEdgeVariance(0.0),
-          totalRtlChars(0), totalLtrChars(0),
+        : totalRtlChars(0), totalLtrChars(0),
           ltrVotes(0), rtlVotes(0) {}
 };
 
@@ -51,12 +88,11 @@ struct DirectionAnalysis {
 static void CountScriptCharacters(const std::string& text, int& rtlCount, int& ltrCount);
 static LineMetrics AnalyzeLine(const std::vector<ParsedTextPlacement>& line);
 static std::vector<std::vector<ParsedTextPlacement>> GroupIntoLines(const ParsedTextPlacementList& placements);
-static DirectionAnalysis AnalyzePageDirection(const ParsedTextPlacementListList& textsForPages);
-static int DetermineAlignmentDirection(const DirectionAnalysis& analysis);
-static int DetermineContentDirection(const DirectionAnalysis& analysis);
+static void AnalyzePageDirection(const ParsedTextPlacementList& placements, DirectionAnalysis& analysis);
+static double DetermineAlignmentConfidence(const DirectionAnalysis& analysis);
+static double DetermineContentConfidence(const DirectionAnalysis& analysis);
 
 // Helper functions from TextComposer for line grouping (static to avoid symbol conflicts)
-static const double LINE_HEIGHT_THRESHOLD = 5.0;
 
 static int GetOrientationCode(const ParsedTextPlacement& a) {
     // Determine text orientation from transformation matrix
@@ -261,7 +297,7 @@ void AnalyzePageDirection(const ParsedTextPlacementList& placements, DirectionAn
     std::vector<std::vector<ParsedTextPlacement>> lines = GroupIntoLines(placements);
 
     // Need minimum lines for statistical significance
-    if (lines.size() < 3) return;
+    if (lines.size() < MIN_LINES_FOR_ANALYSIS) return;
 
     // Calculate metrics for each line
     std::vector<LineMetrics> lineMetrics;
@@ -278,78 +314,53 @@ void AnalyzePageDirection(const ParsedTextPlacementList& placements, DirectionAn
     double leftVar = CalculateVariance(lineMetrics, true);
     double rightVar = CalculateVariance(lineMetrics, false);
 
-    analysis.leftEdgeVariance += leftVar;
-    analysis.rightEdgeVariance += rightVar;
-
     // Vote based on alignment (left aligned = LTR, right aligned = RTL)
-    if (leftVar < rightVar * 0.7) {  // Left is significantly more aligned
+    if (leftVar < rightVar * ALIGNMENT_VARIANCE_RATIO) {
         analysis.ltrVotes++;
-    } else if (rightVar < leftVar * 0.7) {  // Right is significantly more aligned
+    } else if (rightVar < leftVar * ALIGNMENT_VARIANCE_RATIO) {
         analysis.rtlVotes++;
     }
     // If similar variance, no vote (mixed/uncertain)
 }
 
-int DetermineAlignmentDirection(const DirectionAnalysis& analysis) {
-    if (analysis.ltrVotes + analysis.rtlVotes > 0) {
-        // Majority wins with 60% threshold
-        double rtlRatio = static_cast<double>(analysis.rtlVotes) / (analysis.ltrVotes + analysis.rtlVotes);
-        if (rtlRatio >= 0.6) return 1;  // RTL
-        if (rtlRatio <= 0.4) return 0;  // LTR
+/**
+ * Returns RTL confidence from alignment signal (0.0 = fully LTR, 1.0 = fully RTL, 0.5 = neutral).
+ * Uses per-page vote ratios when available, otherwise returns neutral.
+ */
+double DetermineAlignmentConfidence(const DirectionAnalysis& analysis) {
+    int totalVotes = analysis.ltrVotes + analysis.rtlVotes;
+    if (totalVotes > 0) {
+        return static_cast<double>(analysis.rtlVotes) / totalVotes;
     }
-
-    // Fallback: compare overall variance
-    if (analysis.leftEdgeVariance < analysis.rightEdgeVariance * 0.8) {
-        return 0;  // LTR (left aligned)
-    } else if (analysis.rightEdgeVariance < analysis.leftEdgeVariance * 0.8) {
-        return 1;  // RTL (right aligned)
-    }
-
-    // Uncertain, default to LTR
-    return 0;
+    return CONFIDENCE_NEUTRAL;
 }
 
-int DetermineContentDirection(const DirectionAnalysis& analysis) {
+/**
+ * Returns RTL confidence from content signal (0.0 = fully LTR, 1.0 = fully RTL, 0.5 = neutral).
+ * Based on the proportion of RTL vs LTR script characters.
+ */
+double DetermineContentConfidence(const DirectionAnalysis& analysis) {
     int totalChars = analysis.totalRtlChars + analysis.totalLtrChars;
-
     if (totalChars == 0) {
-        return 0;  // No directional characters, default LTR
+        return CONFIDENCE_NEUTRAL;
     }
-
-    // Need significant RTL presence (2:1 ratio) to vote RTL
-    if (analysis.totalRtlChars > analysis.totalLtrChars * 2) {
-        return 1;  // RTL
-    }
-
-    return 0;  // LTR
+    return static_cast<double>(analysis.totalRtlChars) / totalChars;
 }
 
 int DetectTextDirection(const ParsedTextPlacementListList& textsForPages) {
     DirectionAnalysis analysis;
-    // Initialize all fields
-    analysis.leftEdgeVariance = 0;
-    analysis.rightEdgeVariance = 0;
-    analysis.totalRtlChars = 0;
-    analysis.totalLtrChars = 0;
-    analysis.ltrVotes = 0;
-    analysis.rtlVotes = 0;
 
     // Analyze each page
     for (const auto& pagePlacements : textsForPages) {
         AnalyzePageDirection(pagePlacements, analysis);
     }
 
-    // Combined decision with weighted voting
-    int alignmentVote = DetermineAlignmentDirection(analysis);
-    int contentVote = DetermineContentDirection(analysis);
+    // Weighted combination: alignment 70%, content 30%
+    double alignmentConf = DetermineAlignmentConfidence(analysis);
+    double contentConf = DetermineContentConfidence(analysis);
+    double combined = ALIGNMENT_WEIGHT * alignmentConf + CONTENT_WEIGHT * contentConf;
 
-    // If both agree, use that
-    if (alignmentVote == contentVote) {
-        return alignmentVote;
-    }
-
-    // Alignment signal is stronger (70% weight), prefer it
-    return alignmentVote;
+    return combined >= RTL_DECISION_THRESHOLD ? DIRECTION_RTL : DIRECTION_LTR;
 }
 
 } // namespace PdfParser
